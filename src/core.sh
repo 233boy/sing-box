@@ -23,6 +23,7 @@ protocol_list=(
     AnyTLS
     # Direct
     Socks
+    AnyTLS-REALITY
 )
 ss_method_list=(
     aes-128-gcm
@@ -68,6 +69,7 @@ info_list=(
     "用户名 (Username)"
     "跳过证书验证 (allowInsecure)"
     "拥塞控制算法 (congestion_control)"
+    "短 ID (Short ID)"
 )
 change_list=(
     "更改协议"
@@ -83,6 +85,7 @@ change_list=(
     "更改 SNI (serverName)"
     "更改伪装网站"
     "更改用户名 (Username)"
+    "更改 Short ID"
 )
 servername_list=(
     www.amazon.com
@@ -312,6 +315,35 @@ ask() {
     unset is_opt_msg is_opt_input_msg is_tmp_list is_ask_result is_default_arg is_emtpy_exit
 }
 
+# AnyTLS uses a password, not VLESS UUID/flow. Keep the script's public_key_ tag
+# so another invocation can reconstruct the client without storing a second file.
+anyreality_server() {
+    [[ $password ]] || password=$("$is_core_bin" generate rand 24 --hex) || return 1
+    [[ $is_short_id ]] || is_short_id=$("$is_core_bin" generate rand 8 --hex) || return 1
+    [[ $is_private_key ]] || get_pbk
+    [[ $is_servername ]] || is_servername=$is_random_servername
+    [[ $password && $password != *[[:cntrl:]]* ]] || return 1
+    [[ $is_short_id =~ ^([[:xdigit:]]{2}){1,8}$ ]] || return 1
+    [[ $is_servername =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || return 1
+    [[ $is_private_key =~ ^[A-Za-z0-9_-]{43}$ && $is_public_key =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    is_new_json=$(jq -Rn --arg tag "$is_config_name" --argjson port "$port" \
+        --arg sni "$is_servername" --arg sid "$is_short_id" --arg pbk "$is_public_key" '
+        input as $pass | input as $key | {
+            inbounds:[{
+                tag:$tag, type:"anytls", listen:"::", listen_port:$port,
+                users:[{password:$pass}],
+                padding_scheme:["stop=8", "0=30-30", "1=100-400",
+                    "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+                    "3=9-9,500-1000", "4=500-1000", "5=500-1000", "6=500-1000", "7=500-1000"],
+                tls:{enabled:true, server_name:$sni, reality:{enabled:true,
+                    handshake:{server:$sni, server_port:443}, private_key:$key, short_id:[$sid]}}
+            }],
+            outbounds:[{type:"direct"}, {type:"direct", tag:("public_key_" + $pbk)}]
+        }' <<<"$password
+$is_private_key") || return 1
+    "$is_core_bin" check -c stdin <<<"$is_new_json"
+}
+
 # create file
 create() {
     case $1 in
@@ -332,8 +364,15 @@ create() {
         is_json_file=$is_conf_dir/$is_config_name
         # get json
         [[ $is_change || ! $json_str ]] && get protocol $2
-        [[ $net == "reality" ]] && is_add_public_key=",outbounds:[{type:\"direct\"},{tag:\"public_key_$is_public_key\",type:\"direct\"}]"
-        is_new_json=$(jq "{inbounds:[{tag:\"$is_config_name\",type:\"$is_protocol\",$is_listen,listen_port:$port,$json_str}]$is_add_public_key}" <<<{})
+        if [[ $net == anyreality ]]; then
+            anyreality_server || {
+                err "生成 AnyTLS-REALITY 失败，请检查密码、SNI、密钥和 Short ID（2 到 16 位偶数长度的十六进制）。"
+                return 1
+            }
+        else
+            [[ $net == "reality" ]] && is_add_public_key=",outbounds:[{type:\"direct\"},{tag:\"public_key_$is_public_key\",type:\"direct\"}]"
+            is_new_json=$(jq "{inbounds:[{tag:\"$is_config_name\",type:\"$is_protocol\",$is_listen,listen_port:$port,$json_str}]$is_add_public_key}" <<<{})
+        fi
         [[ $is_test_json ]] && return # tmp test
         # only show json, dont save to file.
         [[ $is_gen ]] && {
@@ -342,10 +381,26 @@ create() {
             msg
             return
         }
-        # del old file
-        [[ $is_config_file ]] && is_no_del_msg=1 && del $is_config_file
-        # save json to file
-        cat <<<$is_new_json >$is_json_file
+        if [[ $net == anyreality ]]; then
+            # Never discard a working node until the validated replacement is on disk.
+            if [[ $is_config_file != "$is_config_name" && -e $is_json_file ]]; then
+                err "配置已存在: $is_config_name"
+                return 1
+            fi
+            local pending
+            pending=$(mktemp "$is_conf_dir/.anyreality.XXXXXXXX") || return 1
+            if ! printf '%s\n' "$is_new_json" >"$pending" || ! mv -f "$pending" "$is_json_file"; then
+                rm -f "$pending"
+                err "无法保存: $is_config_name"
+                return 1
+            fi
+            if [[ $is_config_file && $is_config_file != "$is_config_name" ]]; then
+                is_no_del_msg=1 && del "$is_config_file"
+            fi
+        else
+            [[ $is_config_file ]] && is_no_del_msg=1 && del $is_config_file
+            cat <<<$is_new_json >$is_json_file
+        fi
         if [[ $is_new_install ]]; then
             # config.json
             create config.json
@@ -358,14 +413,17 @@ create() {
         manage restart &
         ;;
     client)
-        is_tls=tls
-        is_client=1
-        get info $2
-        [[ ! $is_client_id_json ]] && err "($is_config_name) 不支持生成客户端配置."
-        is_new_json=$(jq '{outbounds:[{tag:'\"$is_config_name\"',protocol:'\"$is_protocol\"','"$is_client_id_json"','"$is_stream"'}]}' <<<{})
-        msg
-        jq <<<$is_new_json
-        msg
+        get info "$2" >&2
+        [[ $net == anyreality ]] || err "($is_config_name) 仅支持生成 AnyTLS-REALITY 客户端配置."
+        jq -Rn --arg tag "${is_config_name%.json}" --arg server "$ip" --argjson port "$port" \
+            --arg sni "$is_servername" --arg sid "$is_short_id" --arg pbk "$is_public_key" '
+            {outbounds:[{
+                tag:$tag, type:"anytls", server:$server, server_port:$port, password:input,
+                idle_session_check_interval:"30s", idle_session_timeout:"30s", min_idle_session:5,
+                tls:{enabled:true, disable_sni:false, server_name:$sni, insecure:false,
+                    utls:{enabled:true, fingerprint:"chrome"},
+                    reality:{enabled:true, public_key:$pbk, short_id:$sid}}
+            }]}' <<<"$password"
         ;;
     caddy)
         load caddy.sh
@@ -436,6 +494,9 @@ change() {
         sni | servername | servernames)
             is_change_id=10
             ;;
+        sid | short-id | short_id)
+            is_change_id=13
+            ;;
         web | proxy-site)
             is_change_id=11
             ;;
@@ -446,9 +507,9 @@ change() {
         esac
     fi
     [[ $is_try_change ]] && return
-    [[ $is_dont_auto_exit ]] && {
-        get info $1
-    } || {
+    if [[ $is_dont_auto_exit ]]; then
+        get info "$1" || return 1
+    else
         [[ $is_change_id ]] && {
             is_change_msg=${change_list[$is_change_id]}
             [[ $is_change_id == 'full' ]] && {
@@ -458,7 +519,7 @@ change() {
         }
         info $1
         [[ $is_auto_get_config ]] && msg "\n自动选择: $is_config_file"
-    }
+    fi
     is_old_net=$net
     [[ $is_tcp_http ]] && net=http
     [[ $host ]] && net=$is_protocol-$net-tls
@@ -474,12 +535,12 @@ change() {
     }
     case $is_change_id in
     full)
-        add $net ${@:3}
+        add "$net" "${@:3}"
         ;;
     0)
         # new protocol
         is_set_new_protocol=1
-        add ${@:3}
+        add "${@:3}"
         ;;
     1)
         # new port
@@ -523,8 +584,12 @@ change() {
         is_new_pass=$3
         if [[ $ss_password || $password ]]; then
             [[ $is_auto ]] && {
-                get_uuid && is_new_pass=$tmp_uuid
-                [[ $ss_password ]] && is_new_pass=$(get ss2022)
+                if [[ $net == anyreality ]]; then
+                    is_new_pass=$("$is_core_bin" generate rand 24 --hex) || err "创建密码失败."
+                else
+                    get_uuid && is_new_pass=$tmp_uuid
+                    [[ $ss_password ]] && is_new_pass=$(get ss2022)
+                fi
             }
         else
             err "($is_config_file) 不支持更改密码."
@@ -589,6 +654,13 @@ change() {
             if [[ $is_new_private_key == $is_new_public_key ]]; then
                 err "Private key 和 Public key 不能一样."
             fi
+            if [[ $net == anyreality ]]; then
+                # anyreality_server validates both fields and checks the new config before saving.
+                is_private_key=$is_new_private_key
+                is_public_key=$is_new_public_key
+                add "$net"
+                return
+            fi
             is_tmp_json=$is_conf_dir/$is_config_file-$uuid
             cp -f $is_conf_dir/$is_config_file $is_tmp_json
             sed -i s#$is_private_key #$is_new_private_key# $is_tmp_json
@@ -641,6 +713,13 @@ change() {
         }
         msg "\n已更新伪装网站为: $(_green $proxy_site) \n"
         ;;
+    13)
+        [[ $net == anyreality ]] || err "($is_config_file) 不支持更改 Short ID."
+        is_short_id=$3
+        [[ $is_short_id ]] || ask string is_short_id "请输入新 Short ID 或 auto:"
+        [[ $is_short_id == auto ]] && is_short_id=
+        add "$net"
+        ;;
     12)
         # new socks user
         [[ ! $is_socks_user ]] && err "($is_config_file) 不支持更改用户名 (Username)."
@@ -662,7 +741,7 @@ del() {
             msg "\n是否删除配置文件?: $is_config_file"
             pause
         fi
-        rm -rf $is_conf_dir/"$is_config_file"
+        rm -f -- "$is_conf_dir/$is_config_file" || return 1
         [[ ! $is_new_json ]] && manage restart &
         [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
 
@@ -683,7 +762,9 @@ del() {
         is_conf_dir_empty=1
     fi
     unset is_dont_get_ip
-    [[ $is_dont_auto_exit ]] && unset is_config_file
+    if [[ $is_dont_auto_exit ]]; then
+        unset is_config_file
+    fi
 }
 
 # uninstall
@@ -816,6 +897,9 @@ add() {
         trojan)
             is_new_protocol=Trojan
             ;;
+        anyreality | anytls-reality)
+            is_new_protocol=AnyTLS-REALITY
+            ;;
         anytls)
             is_new_protocol=AnyTLS
             ;;
@@ -835,7 +919,7 @@ add() {
     # no prefer protocol
     [[ ! $is_new_protocol ]] && ask set_protocol
 
-    if [[ ${is_new_protocol,,} == 'anytls' ]]; then
+    if [[ ${is_new_protocol,,} == anytls* ]]; then
         is_core_major=$(echo "$is_core_ver" | cut -d. -f1)
         is_core_minor=$(echo "$is_core_ver" | cut -d. -f2)
         if [[ ${is_core_major:-0} -lt 1 || ${is_core_major:-0} -eq 1 && ${is_core_minor:-0} -lt 12 ]]; then
@@ -860,6 +944,17 @@ add() {
         is_use_port=$2
         is_use_pass=$3
         is_add_opts="[port] [password]"
+        ;;
+    anytls-reality)
+        is_reality=1
+        is_anytls_domain=
+        is_use_port=$2
+        is_use_pass=$3
+        is_use_servername=$4
+        [[ $is_use_servername == auto ]] && is_use_servername=
+        [[ $5 && $5 != auto ]] && is_short_id=$5
+        is_add_opts="[port] [password] [sni] [short_id]"
+        [[ $# -gt 5 ]] && err "请使用: $is_core add anyreality $is_add_opts"
         ;;
     *reality*)
         is_reality=1
@@ -896,7 +991,7 @@ add() {
     esac
 
     [[ $1 && ! $is_change ]] && {
-        msg "\n使用协议: $is_new_protocol"
+        [[ ! $is_gen || $is_new_protocol != AnyTLS-REALITY ]] && msg "\n使用协议: $is_new_protocol"
         # err msg tips
         is_err_tips="\n\n请使用: $(_green $is_core add $1 $is_add_opts) 来添加 $is_new_protocol 配置"
     }
@@ -1072,7 +1167,8 @@ add() {
     fi
 
     # create json
-    create server $is_new_protocol
+    create server $is_new_protocol || return 1
+    [[ $is_gen && $net == anyreality ]] && return 0
 
     # show config info.
     info
@@ -1097,6 +1193,7 @@ get() {
         ;;
     file)
         is_file_str=$2
+        [[ ${2,,} == anyreality ]] && is_file_str='^AnyTLS-REALITY-'
         [[ ! $is_file_str ]] && is_file_str='.json$'
         # is_all_json=("$(ls $is_conf_dir | grep -E $is_file_str)")
         readarray -t is_all_json <<<"$(ls $is_conf_dir | grep -E -i "$is_file_str" | sed '/dynamic-port-.*-link/d' | head -233)" # limit max 233 lines for show.
@@ -1110,21 +1207,38 @@ get() {
     info)
         get file $2
         if [[ $is_config_file ]]; then
-            is_json_str=$(cat $is_conf_dir/"$is_config_file" | sed s#//.*##)
-            is_json_data=$(jq '(.inbounds[0]|.type,.listen_port,(.users[0]|.uuid,.password,.username),.method,.password,.override_port,.override_address,(.transport|.type,.path,.headers.host),(.tls|.server_name,.reality.private_key)),(.outbounds[1].tag)' <<<$is_json_str)
-            [[ $? != 0 ]] && err "无法读取此文件: $is_config_file"
-            is_up_var_set=(null is_protocol port uuid password username ss_method ss_password door_port door_addr net_type path host is_servername is_private_key is_public_key)
+            # Read JSON first: a password can contain //, quotes, spaces or glob characters.
+            is_json_str=$(<"$is_conf_dir/$is_config_file")
+            if ! jq -e . >/dev/null 2>&1 <<<"$is_json_str"; then
+                is_json_str=$(sed 's#//.*##' <<<"$is_json_str")
+            fi
+            is_json_data=$(jq -r '(
+                (.inbounds[0] | .type, .listen_port, (.users[0] | .uuid, .password, .username),
+                    .method, .password, .override_port, .override_address,
+                    (.transport | .type, .path, .headers.host), (.tls | .server_name, .reality.private_key)),
+                .outbounds[1].tag,
+                (.inbounds[0].tls.reality.short_id | if type == "array" then .[0] else . end),
+                .inbounds[0].tls.reality.enabled)
+                | (. // "" | tostring) | if test("[\r\n]") then error("invalid field") else . end' <<<"$is_json_str") || err "无法读取此文件: $is_config_file"
+            is_up_var_set=(is_protocol port uuid password username ss_method ss_password door_port door_addr net_type path host is_servername is_private_key is_public_key is_short_id is_reality_enabled)
             [[ $is_debug ]] && msg "\n------------- debug: $is_config_file -------------"
-            i=0
-            for v in $(sed 's/""/null/g;s/"//g' <<<"$is_json_data"); do
-                ((i++))
-                [[ $is_debug ]] && msg "$i-${is_up_var_set[$i]}: $v"
-                export ${is_up_var_set[$i]}="${v}"
+            local -a fields
+            readarray -t fields <<<"$is_json_data"
+            for i in "${!is_up_var_set[@]}"; do
+                v=${is_up_var_set[$i]}
+                printf -v "$v" '%s' "${fields[$i]}"
+                [[ $is_debug ]] && msg "$((i+1))-$v: ${!v}"
             done
-            for v in ${is_up_var_set[@]}; do
-                [[ ${!v} == 'null' ]] && unset $v
-            done
+            is_reality=
+            is_anytls_domain=
 
+            if [[ $is_protocol == anytls && ( $is_reality_enabled || $is_private_key || $is_config_file == AnyTLS-REALITY-* ) ]]; then
+                if [[ $is_reality_enabled != true || ! $is_private_key || ! $password || ! $is_servername ||
+                      ! $is_public_key =~ ^public_key_[A-Za-z0-9_-]{43}$ || ! $is_short_id =~ ^([[:xdigit:]]{2}){1,8}$ ]]; then
+                    err "缺少有效的 REALITY 配置、密钥、Short ID、密码或 SNI，无法还原节点: $is_config_file"
+                    return 1
+                fi
+            fi
             if [[ $is_private_key ]]; then
                 is_reality=1
                 net_type+=reality
@@ -1156,6 +1270,11 @@ get() {
         is_lower=${2,,}
         net=
         is_users="users:[{uuid:\"$uuid\"}]"
+        if [[ $is_lower == anytls-reality ]]; then
+            net=anyreality
+            is_protocol=anytls
+            return 0
+        fi
         # tmp tls key
         is_tls_cer=$is_core_dir/bin/tls.cer
         is_tls_key=$is_core_dir/bin/tls.key
@@ -1241,7 +1360,7 @@ get() {
             err "无法识别协议: $is_config_file"
             ;;
         esac
-        [[ $net ]] && return # if net exist, dont need more json args
+        [[ $net ]] && return 0 # if net exist, dont need more json args
         [[ $host && $is_lower =~ "tls" ]] && {
             [[ ! $path ]] && path="/$uuid"
             is_path_host_json=",path:\"$path\",headers:{host:\"$host\"}"
@@ -1455,6 +1574,14 @@ info() {
         is_info_str=($is_protocol $is_addr $port $uuid $is_flow $is_net_type reality $is_servername chrome $is_public_key)
         is_url="$is_protocol://$uuid@$is_addr:$port?encryption=none&security=reality&flow=$is_flow&type=$is_net_type&sni=$is_servername&pbk=$is_public_key&fp=chrome#233boy-$net-$is_addr"
         ;;
+    anyreality)
+        is_can_change=(0 1 4 9 10 13)
+        is_info_show=(0 1 2 10 4 8 16 17 18 22)
+        is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tcp reality "$is_servername" chrome "$is_public_key" "$is_short_id")
+        local encoded_pass
+        encoded_pass=$(jq -Rr '@uri' <<<"$password")
+        is_url="anytls://$encoded_pass@$is_addr:$port?security=reality&sni=$is_servername&fp=chrome&pbk=$is_public_key&sid=$is_short_id&type=tcp#233boy-$net-$is_addr"
+        ;;
     anytls)
         is_can_change=(0 1 4)
         if [[ $is_anytls_domain ]]; then
@@ -1489,7 +1616,7 @@ info() {
         else
             tt='\t\t'
         fi
-        msg "$a $tt= \e[${is_color}m${is_info_str[$i]}\e[0m"
+        printf '%s %b= \e[%sm%s\e[0m\n' "$a" "$tt" "$is_color" "${is_info_str[$i]}"
     done
     if [[ $is_new_install ]]; then
         warn "首次安装请查看脚本帮助文档: $(msg_ul https://233boy.com/$is_core/$is_core-script/)"
@@ -1679,7 +1806,7 @@ main() {
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1
-        add ${@:2}
+        add "${@:2}"
         ;;
     bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
         is_run_command=$1
@@ -1695,11 +1822,11 @@ main() {
         _try_enable_bbr
         ;;
     c | config | change)
-        change ${@:2}
+        change "${@:2}"
         ;;
-    # client | genc)
-    #     create client $2
-    #     ;;
+    client | genc)
+        create client "$2"
+        ;;
     d | del | rm)
         del $2
         ;;
@@ -1718,7 +1845,7 @@ main() {
             msg
             for v in $(ls $is_conf_dir | grep .json$ | sed '/dynamic-port-.*-link/d'); do
                 msg "fix: $v"
-                change $v full
+                (change "$v" full) # isolate protocol state between files
             done
             _green "\nfix 完成.\n"
             ;;
@@ -1827,7 +1954,7 @@ main() {
         if [[ $is_change_id ]]; then
             unset is_try_change
             [[ $2 ]] && {
-                change $2 $1 ${@:3}
+                change "$2" "$1" "${@:3}"
             } || {
                 change
             }

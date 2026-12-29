@@ -17,6 +17,7 @@
 - 一键添加 Trojan
 - 一键添加 Hysteria2
 - 一键添加 AnyTLS
+- 一键添加 [AnyTLS-REALITY（AnyReality）](#anytls-reality)
 - 一键添加 Shadowsocks 2022
 - 一键添加 VMess-(TCP/HTTP/QUIC)
 - 一键添加 VMess-(WS/H2/HTTPUpgrade)-TLS
@@ -26,6 +27,24 @@
 - 一键更改伪装网站
 - 一键更改 (端口/UUID/密码/域名/路径/加密方式/SNI/等...)
 - 还有更多...
+
+# AnyTLS-REALITY
+
+在「添加配置」中选择 `AnyTLS-REALITY`，或运行 `sb add anyreality [port] [password] [sni] [short_id]`。也可用 `anytls-reality` 作为协议名。需要 sing-box 1.12+ 及支持 REALITY 的构建。普通 `sb add anytls` 仍使用自签证书或 ACME。
+
+```sh
+# 将 example.com 换成服务器可访问、支持 TLS 1.3 的握手目标域名
+sb add anyreality 8443 auto example.com
+sb info AnyTLS-REALITY-8443.json
+sb url AnyTLS-REALITY-8443.json
+sb qr AnyTLS-REALITY-8443.json
+sb client AnyTLS-REALITY-8443.json
+```
+
+- 新建时可省略参数或填 `auto`。默认生成随机密码、密钥对和 8 字节的 Short ID。自定义 Short ID 为 2 到 16 个十六进制字符，长度须为偶数。SNI 同时用于 REALITY 握手目标（端口 443），无需申请证书。
+- `sb client` 输出含单个 AnyTLS 出站的 `outbounds` 对象，不含本地入站或路由。若客户端不识别 `anytls://` 中的 REALITY 参数，可使用 JSON，不要开启跳过证书验证。`sb gen anyreality` 只打印新的服务端配置，包含私钥，请勿分享。
+- 用 `sb port`、`sb passwd`、`sb sni`、`sb key`、`sb sid` 单独修改参数后重新导出，例如 `sb sid 8443 auto`。手动指定密钥时请确保来自同一对。公钥沿用 `public_key_` 出站标签保存。脚本按单用户、单 Short ID 管理节点，请勿用 `fix` 重写手工维护的多用户配置。
+- 隔离测试：`bash tests/anyreality.sh`（Linux、bubblewrap、Python 3.9+、iproute2、curl、OpenSSL、jq、带 uTLS 的 sing-box；可用 `SING_BOX_BIN` 指定核心绝对路径）。仅使用回环网络和临时凭据，不操作系统服务。
 
 # 设计理念
 
