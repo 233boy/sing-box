@@ -147,7 +147,7 @@ get_port() {
             err "自动获取可用端口失败次数达到 233 次, 请检查端口占用情况."
         fi
         tmp_port=$(shuf -i 445-65535 -n 1)
-        [[ ! $(is_test port_used $tmp_port) && $tmp_port != $port ]] && break
+        [[ ! $(is_test port_used $tmp_port "$is_port_net") && $tmp_port != $port ]] && break
     done
 }
 
@@ -182,7 +182,7 @@ is_test() {
         fi
         ;;
     port_used)
-        [[ $(is_port_used $2) && ! $is_cant_test_port ]] && echo ok
+        [[ $(is_port_used $2 "$3") && ! $is_cant_test_port ]] && echo ok
         ;;
     domain)
         echo $2 | grep -E -i '^\w(\w|\-|\.)?+\.\w+$'
@@ -197,20 +197,40 @@ is_test() {
 
 }
 
+# get protocol listen network: tcp, udp or both
+get_port_net() {
+    case ${1,,} in
+    tuic* | hysteria* | *quic*)
+        echo udp
+        ;;
+    shadowsocks* | direct* | socks*)
+        echo tcp udp
+        ;;
+    *)
+        echo tcp
+        ;;
+    esac
+}
+
+# $1 port, $2 network (tcp, udp or "tcp udp"), default both
 is_port_used() {
-    if [[ $(type -P netstat) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
-    fi
-    if [[ $(type -P ss) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(ss -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        echo $is_used_port | sed 's/ /\n/g' | grep ^${1}$
-        return
-    fi
-    is_cant_test_port=1
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+    local v is_used_port_var
+    for v in ${2:-tcp udp}; do
+        is_used_port_var=is_used_port_$v
+        if [[ ! ${!is_used_port_var} ]]; then
+            if [[ $(type -P netstat) ]]; then
+                printf -v $is_used_port_var '%s' "$(netstat -${v:0:1}nlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
+            elif [[ $(type -P ss) ]]; then
+                printf -v $is_used_port_var '%s' "$(ss -${v:0:1}nlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
+            else
+                is_cant_test_port=1
+                msg "$is_warn 无法检测端口是否可用."
+                msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+                return
+            fi
+        fi
+        echo ${!is_used_port_var} | sed 's/ /\n/g' | grep ^${1}$ && return
+    done
 }
 
 # ask input a string or pick a option for list.
@@ -281,7 +301,7 @@ ask() {
                     msg "$is_err 请输入正确的端口, 可选(1-65535)"
                     continue
                 }
-                if [[ $(is_test port_used $REPLY) && $is_ask_set != 'door_port' ]]; then
+                if [[ $(is_test port_used $REPLY "$is_port_net") && $is_ask_set != 'door_port' ]]; then
                     msg "$is_err 无法使用 ($REPLY) 端口."
                     continue
                 fi
@@ -388,6 +408,11 @@ create() {
         fi
         is_outbounds='outbounds:[{tag:"direct",type:"direct"}]'
         is_server_config_json=$(jq "{$is_log,$is_dns,$is_ntp$is_outbounds}" <<<{})
+        # keep warp endpoint and rules
+        if [[ -f $is_config_json && $(jq '.endpoints[]?|select(.tag=="warp")|.tag' $is_config_json 2>/dev/null) ]]; then
+            is_warp_keep=$(jq -c '{endpoints:[.endpoints[]|select(.tag=="warp")],rules:[.route.rules[]?|select(.=={action:"sniff"} or .outbound=="warp")]}' $is_config_json 2>/dev/null)
+            [[ $is_warp_keep ]] && is_server_config_json=$(jq --argjson w "$is_warp_keep" '.endpoints=$w.endpoints|if ($w.rules|length)>0 then .route.rules=$w.rules else . end' <<<$is_server_config_json)
+        fi
         cat <<<$is_server_config_json >$is_config_json
         manage restart &
         ;;
@@ -485,9 +510,10 @@ change() {
         # new port
         is_new_port=$3
         [[ $host && ! $is_caddy || $is_no_auto_tls ]] && err "($is_config_file) 不支持更改端口, 因为没啥意义."
+        is_port_net=$(get_port_net $is_protocol-$net)
         if [[ $is_new_port && ! $is_auto ]]; then
             [[ ! $(is_test port $is_new_port) ]] && err "请输入正确的端口, 可选(1-65535)"
-            [[ $is_new_port != 443 && $(is_test port_used $is_new_port) ]] && err "无法使用 ($is_new_port) 端口"
+            [[ $is_new_port != 443 && $(is_test port_used $is_new_port "$is_port_net") ]] && err "无法使用 ($is_new_port) 端口"
         fi
         [[ $is_auto ]] && get_port && is_new_port=$tmp_port
         [[ ! $is_new_port ]] && ask string is_new_port "请输入新端口:"
@@ -834,6 +860,7 @@ add() {
 
     # no prefer protocol
     [[ ! $is_new_protocol ]] && ask set_protocol
+    is_port_net=$(get_port_net $is_new_protocol)
 
     if [[ ${is_new_protocol,,} == 'anytls' ]]; then
         is_core_major=$(echo "$is_core_ver" | cut -d. -f1)
@@ -935,7 +962,7 @@ add() {
             [[ ! $(is_test port ${is_use_port}) ]] && {
                 err "($is_use_port) 不是一个有效的端口. $is_err_tips"
             }
-            [[ $(is_test port_used $is_use_port) && ! $is_gen ]] && {
+            [[ $(is_test port_used $is_use_port "$is_port_net") && ! $is_gen ]] && {
                 err "无法使用 ($is_use_port) 端口. $is_err_tips"
             }
             port=$is_use_port
@@ -994,7 +1021,7 @@ add() {
     if [[ $is_use_tls ]]; then
         if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen && ! $is_dont_test_host ]]; then
             # test auto tls
-            [[ $(is_test port_used 80) || $(is_test port_used 443) ]] && {
+            [[ $(is_test port_used 80 tcp) || $(is_test port_used 443 tcp) ]] && {
                 get_port
                 is_http_port=$tmp_port
                 get_port
@@ -1644,7 +1671,7 @@ is_main_menu() {
         show_help
         ;;
     9)
-        ask list is_do_other "启用BBR 查看日志 测试运行 重装脚本 设置DNS"
+        ask list is_do_other "启用BBR 查看日志 测试运行 重装脚本 设置DNS WARP分流"
         case $REPLY in
         1)
             load bbr.sh
@@ -1663,6 +1690,10 @@ is_main_menu() {
         5)
             load dns.sh
             dns_set
+            ;;
+        6)
+            load warp.sh
+            warp_set
             ;;
         esac
         ;;
@@ -1812,6 +1843,10 @@ main() {
         ;;
     main)
         is_main_menu
+        ;;
+    warp)
+        load warp.sh
+        warp_set "${@:2}"
         ;;
     v | ver | version)
         [[ $is_caddy_ver ]] && is_caddy_ver="/ $(_blue Caddy $is_caddy_ver)"
